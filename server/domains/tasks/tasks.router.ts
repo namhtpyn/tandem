@@ -476,6 +476,35 @@ async function logSubtaskCreation(parentTaskId: string, authorId: string | null,
   await logActivity(parentTaskId, ACTIVITY_KIND.STATUS, authorId, `subtask created: ${childTitle}`, { childId });
 }
 
+/** an assignee never reviews their own work */
+function assertReviewerNotAssignee(nextAssignee: string | null, nextReviewers: string[]) {
+  if (nextAssignee && nextReviewers.includes(nextAssignee))
+    throw new ORPCError('BAD_REQUEST', { message: 'the assignee cannot review their own work' });
+}
+
+/** an edit is news the running agent (and the next relay turn) must see: the relay only ships
+ * messages newer than the reader's last turn, so a title/description change lands as a thread note */
+async function noteTaskEdit(
+  taskId: string,
+  actorId: string | null,
+  before: { title: string; description: string },
+  input: { title?: string; description?: string | null },
+) {
+  const flat = (v: string) => v.replace(/\s*\n\s*/g, ' / ');
+  const edited: string[] = [];
+  if (input.title !== undefined && input.title !== before.title) edited.push(`title: ${input.title}`);
+  if (input.description !== undefined && input.description !== before.description)
+    edited.push(`description: ${input.description ? flat(input.description) : '(empty)'}`);
+  if (!edited.length) return;
+  const { insertActivityMessage } = await import('./thread.service');
+  await insertActivityMessage({
+    taskId,
+    authorId: actorId,
+    body: `task edited — ${edited.join(' | ')}`,
+    payload: { kind: 'NOTE', taskEdited: true },
+  });
+}
+
 export const tasksRouter = os.router({
   /** live list — tasks with assignee info, newest first */
   /** plain GET list (first-load data per the SSE law) */
@@ -529,6 +558,8 @@ export const tasksRouter = os.router({
     .handler(async ({ input, context }) => {
       const refs = normalizeTaskRefs(input);
       await requireExistingRefs({ ...refs, projectId: input.projectId });
+      if (refs.assigneeId && (refs.reviewers ?? []).includes(refs.assigneeId))
+        throw new ORPCError('BAD_REQUEST', { message: 'the assignee cannot review their own work' });
       const status = await resolveCreatedStatus(input.status);
       const session = await (
         context as unknown as { getSession: () => Promise<{ user: { id: string } } | null> }
@@ -567,7 +598,7 @@ export const tasksRouter = os.router({
     // task-state locks, and a case-variant echo of an unchanged id is not a change
     const refs = normalizeTaskRefs(input);
     const rows = await db.query.tasks.findMany({
-      columns: { status: true, assigneeId: true, reviewers: true },
+      columns: { status: true, assigneeId: true, reviewers: true, title: true, description: true },
       where: { id: { eq: input.id } },
       orderBy: { createdAt: 'asc' },
     });
@@ -606,6 +637,10 @@ export const tasksRouter = os.router({
       projectId: input.projectId,
       storedReviewers: storedCanonical,
     });
+    assertReviewerNotAssignee(
+      refs.assigneeId !== undefined ? refs.assigneeId : nonNull(rows[0]).assigneeId,
+      input.reviewers !== undefined && input.reviewers !== null ? (refs.reviewers ?? []) : storedCanonical,
+    );
     const actorId = await selfIdOf(context);
     await db
       .update(tasksTable)
@@ -614,6 +649,7 @@ export const tasksRouter = os.router({
     if (refs.assigneeId !== undefined && refs.assigneeId !== nonNull(rows[0]).assigneeId) {
       await recordAssignment(input.id, refs.assigneeId, 'manual', actorId);
     }
+    await noteTaskEdit(input.id, actorId, nonNull(rows[0]), input);
     await publishChange(CHANGE_RESOURCE.TASKS, CHANGE_ACTION.UPDATE);
     await publishChange(CHANGE_RESOURCE.TASK_ACTIVITY, CHANGE_ACTION.CREATE);
     return { ok: true };

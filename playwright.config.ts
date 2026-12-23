@@ -51,7 +51,8 @@ export default defineConfig({
             'working: step 1/3',
             'working: step 2/3',
             'working: step 3/3',
-            'RESULT: task complete as requested',
+            // a JSON result envelope (prose is no longer a result): the body keeps the old marker text
+            '{"kind": "result", "body": "RESULT: task complete as requested"}',
           ].join('\n'),
           // #276: the CORRECTED re-dispatch's script — used ONLY when the frozen
           // brief carries the verdict-less correction marker (fake-runner parity)

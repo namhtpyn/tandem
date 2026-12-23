@@ -3155,7 +3155,8 @@ export async function escalateReview(
     if (named && chain.includes(named) && !onRound.has(named)) targetId = named;
   }
   /* v8 ignore next -- a fresh chain always has a head when a supervisor edge exists */
-  targetId = targetId ?? chain[0];
+  // never hand the round to someone who is already a reviewer on it (duplicate roster row)
+  targetId = targetId ?? chain.find((id) => !onRound.has(id));
   if (!targetId) {
     // no eligible up-chain target: the round parks on the owner with the why intact —
     // unless the escalator was deleted mid-turn (#370): the removal owns that round.
@@ -3188,7 +3189,7 @@ export async function escalateReview(
   await db
     .update(tasks)
     .set({
-      reviewers: [...task.reviewers.filter((r) => r !== reviewerId), targetId],
+      reviewers: [...new Set([...task.reviewers.filter((r) => r !== reviewerId), targetId])],
       updatedAt: new Date(),
     })
     .where(eq(tasks.id, taskId));

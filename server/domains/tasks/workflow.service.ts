@@ -53,6 +53,8 @@ export const IN_REVIEW_STATUS = STATUS.inReview;
 export const TODO_STATUS = STATUS.todo;
 export const DONE_STATUS = STATUS.done;
 export const CANCELLED_STATUS = STATUS.cancelled;
+/** review rounds before a further submission parks the task for a human (no ping-pong forever) */
+export const MAX_REVIEW_ROUNDS = 5;
 
 const log = consola.withTag('tandem');
 
@@ -114,6 +116,25 @@ async function statusCategoryOf(statusId: string): Promise<string | null> {
 }
 
 /** assignee asks; holder starts as the owner. status → waiting-answer */
+/** the question's holder is always a person: an AI owner's question goes to the nearest human
+ * supervisor instead (a chain that is all AI keeps the AI owner) */
+async function humanHolderFor(candidate: string | null): Promise<string | null> {
+  if (!candidate) return null;
+  const aiRows = await db.query.aiEmployees.findMany({ columns: { userId: true } });
+  const aiIds = new Set(aiRows.map((r) => r.userId));
+  if (!aiIds.has(candidate)) return candidate;
+  const edges = await db.query.employeeSupervisors.findMany({ columns: { employeeId: true, supervisorId: true } });
+  let cur: string = candidate;
+  const seen = new Set<string>([candidate]);
+  for (;;) {
+    const next = edges.find((e) => e.employeeId === cur)?.supervisorId;
+    if (!next || seen.has(next)) return candidate;
+    if (!aiIds.has(next)) return next;
+    seen.add(next);
+    cur = next;
+  }
+}
+
 export async function askQuestion(taskId: string, authorId: string, body: string) {
   const first = await getTask(taskId);
   if (!first.assigneeId) throw new Error('task has no assignee');
@@ -150,7 +171,7 @@ export async function askQuestion(taskId: string, authorId: string, body: string
     const task = attempt === 0 ? first : await getTask(taskId);
     // the park TARGET follows the current row: an owner change inside the retry
     // window parks the question on the owner who owns it now (SPEC: park on ITS owner)
-    const holder = task.ownerId ?? task.createdBy;
+    const holder = await humanHolderFor(task.ownerId ?? task.createdBy);
     if (!holder) throw new Error('task has no owner to answer');
     // REVIEW LAW: the assignee asks from a working status; a REVIEWER may ask from
     // in-review (the round stays open — answering flips back to in-review, the review
@@ -400,6 +421,8 @@ export async function addNote(
     // else the membership rule applies — thread-only, never a dispatch guess
     const statusCat = rows.find((r) => r.id === current.status)?.category;
     if (!statusCat || excluded.includes(statusCat)) return { steered: false as const };
+    // a parent with open subtasks cannot take work: the send stays thread-only
+    if (await hasOpenChildren(taskId)) return { steered: false as const };
     if (!current.assigneeId) return { steered: false as const };
     const ai = await db.query.aiEmployees.findFirst({
       columns: { userId: true },
@@ -465,6 +488,37 @@ export async function addNote(
   return { steered: false as const };
 }
 
+/** the round cap: at MAX_REVIEW_ROUNDS a further submission parks the task for a human instead of opening another round */
+async function parkAtRoundLimit(
+  taskId: string,
+  task: { status: string; updatedAt: Date },
+  authorId: string,
+): Promise<boolean> {
+  if ((await currentRound(taskId)) < MAX_REVIEW_ROUNDS) return false;
+  const parked = await db
+    .update(tasks)
+    .set({
+      status: STATUS.blocked,
+      parkFromStatus: task.status,
+      preBlockStatus: null,
+      parkRearmAttempts: 0,
+      parkRearmAfter: null,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(tasks.id, taskId), eq(tasks.status, task.status), eq(tasks.updatedAt, task.updatedAt)))
+    .returning({ id: tasks.id });
+  if (parked.length === 0) throw new Error('task state changed during submit — a settle owns the outcome');
+  await logActivity(
+    taskId,
+    ACTIVITY_KIND.STATUS,
+    authorId,
+    `review round limit reached (${MAX_REVIEW_ROUNDS}) — parked for a human`,
+    { reviewRoundCap: true },
+  );
+  await publishChange(CHANGE_RESOURCE.TASKS, CHANGE_ACTION.UPDATE);
+  return true;
+}
+
 export async function submitResult(taskId: string, authorId: string, body: string) {
   const task = await getTask(taskId);
   // WORKING-CATEGORY gate (SPEC: submit from "a working status" — the seeded
@@ -485,7 +539,8 @@ export async function submitResult(taskId: string, authorId: string, body: strin
   // driver 500. Absent ids drop out of the round; zero survivors completes exactly
   // as if no reviewer were set.
   const roster = task.reviewers;
-  const reviewers = await liveReviewers(roster);
+  // an assignee never reviews their own work: the roster can never include them
+  const reviewers = (await liveReviewers(roster)).filter((id) => id !== task.assigneeId);
   // skipped = distinct stored entries that no longer name a company user (deleted
   // employees, legacy non-uuid junk); case variants of ONE id are the same
   // reviewer, not a skip (UUID-CASE LAW). A reviewer the round-open transaction drops
@@ -533,6 +588,7 @@ export async function submitResult(taskId: string, authorId: string, body: strin
   // (updateRunMessageBody) — the submission must not post a second agent-authored
   // thread row; the activity row stays for the review brief + audit
   await logActivity(taskId, ACTIVITY_KIND.VERDICT, authorId, body, { submitted: true, reviewers }, { thread: false });
+  if (reviewers.length > 0 && (await parkAtRoundLimit(taskId, task, authorId))) return { status: STATUS.blocked };
   if (reviewers.length > 0) {
     // ROUND + FLIP IN ONE TRANSACTION (#394): the round's rows and obligations commit
     // only together with the in-review flip, so a submit that loses the terminal

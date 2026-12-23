@@ -87,6 +87,8 @@ export function chainToRoot(startId: string, edges: Array<{ employeeId: string; 
   return levels;
 }
 
+export type BriefChild = { title: string; status: string; assigneeName: string | null; result: string | null };
+
 type BriefInput = {
   companyPrompt?: string;
   projectPrompt?: string;
@@ -117,6 +119,10 @@ type BriefInput = {
   /** reader already ran this task: the ticket lives in their session, prompt is a relay */
   relay: boolean;
   attachments?: BriefAttachment[];
+  /** child tasks and their outcome — the parent reads these on its next turn */
+  children?: BriefChild[];
+  /** a work turn re-dispatched once after ending without a result envelope */
+  workCorrection?: boolean;
 };
 
 /** files listed in the brief's ATTACHMENTS section; inline marks the ones that
@@ -128,6 +134,8 @@ export type BriefAttachment = {
   size: number;
   remotePath: string;
   inline: boolean;
+  /** an assignee output listed as evidence for a review turn */
+  evidence?: boolean;
 };
 
 /** PROMPT-INLINE IMAGES (SPEC 2026-10-31): label which inputs will ride the
@@ -157,6 +165,7 @@ export function buildBrief(input: BriefInput) {
       ...orgSection(input),
       '',
       'CONTINUATION — you worked on this task before; the messages below are everything new since your last turn. If you are missing earlier context (fresh session), ask for the full ticket via a blocked envelope.',
+      ...childrenSection(input),
       ...activitySection(input),
       ...attachmentsSection(input),
       ...contractSection(input),
@@ -166,6 +175,7 @@ export function buildBrief(input: BriefInput) {
     ...orgSection(input),
     ...contextSection(input),
     ...taskSection(input),
+    ...childrenSection(input),
     ...activitySection(input),
     ...attachmentsSection(input),
     ...contractSection(input),
@@ -285,6 +295,17 @@ function activitySection(input: BriefInput) {
 }
 
 /** files already staged on this machine for the run */
+function childrenSection(input: BriefInput) {
+  if (!input.children?.length) return [];
+  const lines = ['', 'SUBTASKS (what each produced or why it stopped):'];
+  for (const c of input.children)
+    lines.push(
+      `- ${c.title} — ${c.status}${c.assigneeName ? ` (${c.assigneeName})` : ''}: ${c.result?.trim() || '(no result recorded)'}`,
+    );
+  lines.push('Use their outcome — do not redo their work.');
+  return lines;
+}
+
 function attachmentsSection(input: BriefInput) {
   if (!input.attachments?.length) return [];
   const lines = ['', 'ATTACHMENTS (already on this machine — do not re-download):'];
@@ -296,15 +317,31 @@ function attachmentsSection(input: BriefInput) {
         ? 'image — inlined into this prompt'
         : 'image — view with your image tool'
       : 'document — read with file tools';
-    lines.push(`- ${a.remotePath} (${a.filename}, ${kind}, ${Math.max(1, Math.round(a.size / 1024))}KB)`);
+    lines.push(
+      `- ${a.remotePath} (${a.filename}, ${kind}, ${Math.max(1, Math.round(a.size / 1024))}KB${a.evidence ? ', submitted by the assignee' : ''})`,
+    );
   }
   return lines;
 }
 
 /** deliverable location + machine-readable output contract + routing syntax */
+export const WORK_CORRECTION_MARKER = 'CORRECTION (result-less re-dispatch)';
+
+function workCorrectionSection(input: BriefInput) {
+  if (input.workCorrection !== true) return [];
+  return [
+    WORK_CORRECTION_MARKER,
+    'Your previous turn on this task ended WITHOUT a valid result envelope, so this turn was re-dispatched with the same brief.',
+    'The FINAL line of your response MUST be exactly one JSON envelope as specified below (no code fence, no prose after it).',
+    'If you are blocked or need an answer, do NOT answer in prose — emit {"kind": "question", "body": "<…>"} or {"kind": "blocked", "body": "<…>"} instead.',
+    '',
+  ];
+}
+
 function contractSection(input: BriefInput) {
   return [
     '',
+    ...workCorrectionSection(input),
     renderOutputContract(RunVerdictSchema, {
       intro:
         'OUTPUT CONTRACT — end your response with exactly one JSON line (no code fence). ROUTING rides the same line: propose subtasks when a meaningful part belongs to someone else; reassign only when the WHOLE task belongs elsewhere; routing inside your own supervision chain executes immediately, anything outside goes to a human. This JSON line is MANDATORY on every turn:',
@@ -331,7 +368,115 @@ function stripMentions(desc: string) {
 }
 
 /** gather everything the brief needs from the DB (single dispatch-time read) */
-export async function loadBriefData(taskId: string, readerEmployeeId?: string) {
+/** child tasks with their outcome — the parent's next turn reads these */
+async function loadChildOutcomes(taskId: string, nameById: Map<string, string>): Promise<BriefChild[]> {
+  const childRows = await db.query.tasks.findMany({
+    columns: { id: true, title: true, status: true, assigneeId: true },
+    where: { parentTaskId: { eq: taskId } },
+    orderBy: { createdAt: 'asc' },
+  });
+  if (childRows.length === 0) return [];
+  const statusName = new Map(
+    (await db.query.taskStatuses.findMany({ columns: { id: true, name: true } })).map((s) => [s.id, s.name]),
+  );
+  const children: BriefChild[] = [];
+  for (const c of childRows) {
+    const latest = (
+      await db.query.taskMessages.findMany({
+        columns: { body: true },
+        where: { taskId: { eq: c.id } },
+        orderBy: { createdAt: 'desc', id: 'desc' },
+        limit: 1,
+        with: { run: { columns: { output: true } } },
+      })
+    )[0];
+    const envelope = latest?.run ? parseRunEnvelope(latest.run.output) : null;
+    children.push({
+      title: c.title,
+      status: statusName.get(c.status) ?? c.status,
+      assigneeName: c.assigneeId ? (nameById.get(c.assigneeId) ?? null) : null,
+      result: (envelope?.text ?? latest?.body ?? '').trim() || null,
+    });
+  }
+  return children;
+}
+
+/** the files a turn sees: every input, plus (on a review turn) the assignee's outputs as evidence */
+function briefAttachments(
+  taskId: string,
+  attachmentRows: Array<{ id: string; kind: string; filename: string; mime: string; size: number }>,
+  review: boolean,
+) {
+  const base = (a: (typeof attachmentRows)[number]) => ({
+    id: a.id,
+    filename: a.filename,
+    mime: a.mime,
+    size: a.size,
+    remotePath: `~/.tandem/${taskId}/attachments/${a.filename}`,
+  });
+  const inputs = attachmentRows.filter((a) => a.kind === 'input').map(base);
+  if (!review) return markInline(inputs);
+  const evidence = attachmentRows.filter((a) => a.kind === 'output').map((a) => ({ ...base(a), evidence: true }));
+  return markInline([...inputs, ...evidence]);
+}
+
+type RelayRow = {
+  body: string;
+  createdAt: Date;
+  run: { finishedAt: Date | null; employeeId: string | null; output: string } | null;
+  author: { name: string } | null;
+};
+type ConvoRow = Pick<RelayRow, 'body' | 'run' | 'author'> & { extKind: string };
+
+/** the relayed conversation for a reader: everything newer than its last finished turn */
+function relayConvo<T extends RelayRow>(
+  rows: T[],
+  extKind: (m: T) => string,
+  lastFinished: Date | null,
+  readerEmployeeId?: string,
+): ConvoRow[] {
+  const out: ConvoRow[] = [];
+  for (const m of rows) {
+    if (lastFinished && m.createdAt <= lastFinished) continue;
+    const k = extKind(m);
+    if (k === 'status') continue;
+    if (m.run && !(m.run.finishedAt && m.body.trim() !== '' && m.run.employeeId !== readerEmployeeId)) continue;
+    out.push({ body: m.body, run: m.run, author: m.author, extKind: k });
+  }
+  return out;
+}
+
+function briefActivity(convo: ConvoRow[], nameById: Map<string, string>) {
+  return convo.map((m) => {
+    const envelope = m.run ? parseRunEnvelope(m.run.output) : null;
+    return {
+      kind: m.run ? (envelope?.kind ?? 'result') : m.extKind || 'note',
+      authorName: m.run ? (nameById.get(m.run.employeeId ?? '') ?? 'agent') : (m.author?.name ?? null),
+      body: m.body,
+    };
+  });
+}
+
+/** people named in the description who are outside the reader's own chain still need their line */
+function mentionExtras(
+  mentionIds: string[],
+  readerId: string,
+  upIds: string[],
+  downIds: string[],
+  users: Array<{ id: string }>,
+  person: (id: string) => BriefPerson,
+  edges: Array<{ employeeId: string; supervisorId: string }>,
+) {
+  const extra: Array<{ person: BriefPerson; chain: BriefPerson[][] }> = [];
+  for (const mid of mentionIds) {
+    if (mid === readerId || upIds.includes(mid) || downIds.includes(mid)) continue;
+    if (!users.some((u) => u.id === mid)) continue;
+    extra.push({ person: person(mid), chain: chainToRoot(mid, edges).map((lvl) => lvl.map(person)) });
+  }
+  return extra;
+}
+
+export async function loadBriefData(taskId: string, readerEmployeeId?: string, opts: { review?: boolean } = {}) {
   const task = await db.query.tasks.findFirst({
     columns: {
       title: true,
@@ -351,6 +496,8 @@ export async function loadBriefData(taskId: string, readerEmployeeId?: string) {
         .title
     : null;
   const assigneeId = nonNull(task.assigneeId);
+  // the brief speaks as its READER (the assignee on a work turn, the reviewer on a review turn)
+  const readerId = readerEmployeeId ?? assigneeId;
   const edges = await db.query.employeeSupervisors.findMany({
     columns: { employeeId: true, supervisorId: true },
     orderBy: { employeeId: 'asc' },
@@ -368,17 +515,12 @@ export async function loadBriefData(taskId: string, readerEmployeeId?: string) {
     const u = nonNull(users.find((x) => x.id === id));
     return { id, name: nonNull(u).name, title: nonNull(u).title || null, kind: aiById.has(id) ? 'ai' : 'human' };
   };
-  const upLevels = chainToRoot(assigneeId, edges);
+  const upLevels = chainToRoot(readerId, edges);
   const upIds = upLevels.flat();
-  const downIds = edges.filter((e) => e.supervisorId === assigneeId).map((e) => e.employeeId);
+  const downIds = edges.filter((e) => e.supervisorId === readerId).map((e) => e.employeeId);
   const nameToId = new Map(users.map((u) => [u.name, u.id] as const));
   const mentionIds = extractMentionedEmployeeIds(task.description, nameToId);
-  const extra: Array<{ person: BriefPerson; chain: BriefPerson[][] }> = [];
-  for (const mid of mentionIds) {
-    if (mid === assigneeId || upIds.includes(mid) || downIds.includes(mid)) continue;
-    if (!users.some((u) => u.id === mid)) continue;
-    extra.push({ person: person(mid), chain: chainToRoot(mid, edges).map((lvl) => lvl.map(person)) });
-  }
+  const extra = mentionExtras(mentionIds, readerId, upIds, downIds, users, person, edges);
   // prompt source = task_messages (owner ruling 2026-10-26); the relay filter
   // below decides what actually ships. Newest 200 only — the brief relays recent
   // context, never the full archive (desc + reverse keeps asc render order).
@@ -436,30 +578,11 @@ export async function loadBriefData(taskId: string, readerEmployeeId?: string) {
     // no leading "- ": the activity renderer already dashes every line
     .map((p) => `proposal declined: ${p.kind} — ${p.decisionNote}`);
   const extKind = (m: (typeof threadRows)[number]) => activityKindOf(m.activityExt?.payload);
-  const convo = relayRows.filter((m) => {
-    // cutoff gates EVERY row first (relay law) — exclusions never un-filter stale rows
-    if (lastFinished && m.createdAt <= lastFinished) return false;
-    if (extKind(m) === 'status') return false;
-    if (m.run) {
-      // only SETTLED turns relay: an unfinished run's message is still an empty stub,
-      // and the reader's own turns live in session memory
-      return Boolean(m.run.finishedAt) && m.body.trim() !== '' && m.run.employeeId !== readerEmployeeId;
-    }
-    return true;
-  });
+  const convo = relayConvo(relayRows, extKind, lastFinished, readerEmployeeId);
   const nameById = new Map(users.map((u) => [u.id, u.name]));
-  const recent = convo.map((m) => {
-    const envelope = m.run ? parseRunEnvelope(m.run.output) : null;
-    return {
-      // run turns render under their settled envelope kind (a question/blocked result
-      // relays as such); 'result' stays the default when the output never parsed
-      kind: m.run ? (envelope?.kind ?? 'result') : extKind(m) || 'note',
-      // run turns carry no message author; the employee user row names them
-      authorName: m.run ? (nameById.get(m.run.employeeId ?? '') ?? 'agent') : (m.author?.name ?? null),
-      body: m.body,
-    };
-  });
-  const ai = aiById.get(assigneeId);
+  const children = await loadChildOutcomes(taskId, nameById);
+  const recent = briefActivity(convo, nameById);
+  const ai = aiById.get(readerId);
   // company + project prompts ride every brief (user law 2026-10-16: layered context)
   const { getCompanyPrompt } = await import('../settings/settings.service');
   const companyPrompt = await getCompanyPrompt();
@@ -474,21 +597,11 @@ export async function loadBriefData(taskId: string, readerEmployeeId?: string) {
     where: { taskId: { eq: taskId } },
     orderBy: { createdAt: 'asc' },
   });
-  const attachments = markInline(
-    attachmentRows
-      .filter((a) => a.kind === 'input')
-      .map((a) => ({
-        id: a.id,
-        filename: a.filename,
-        mime: a.mime,
-        size: a.size,
-        remotePath: `~/.tandem/${taskId}/attachments/${a.filename}`,
-      })),
-  );
+  const attachments = briefAttachments(taskId, attachmentRows, opts.review === true);
   return {
     companyPrompt,
     projectPrompt: projectRow?.prompt ?? '',
-    agent: person(assigneeId),
+    agent: person(readerId),
     agentInstructions: ai?.instructions ?? '',
     upChain: upLevels.map((lvl) => lvl.map(person)),
     directReports: downIds.map(person),
@@ -505,5 +618,6 @@ export async function loadBriefData(taskId: string, readerEmployeeId?: string) {
     recentActivity: [...recent, ...rejectedNotes.map((n) => ({ kind: 'note', authorName: 'system', body: n }))],
     relay: isRelay,
     attachments,
+    children,
   };
 }
