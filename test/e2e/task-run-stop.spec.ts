@@ -1,8 +1,8 @@
 // STOP-RUN VERB (#229, SPEC): a live run finally offers the human stop path —
 // one click settles the run STOPPED over the runner's stream, releases the RUN
-// LOCK, and the TASK KEEPS ITS STATUS (a stop is not a verdict). Pinned here:
+// LOCK, and PARKS THE TASK (a stop stays stopped — no sweep bounce). Pinned here:
 // the task page's verb fires at a PHONE viewport (MOBILE FIRST) and leaves the
-// task Doing; the drawer verb renders only while the run is live; a second
+// task Blocked; the drawer verb renders only while the run is live; a second
 // stop is an idempotent ok; cancel (the RUN LOCK's other half) lands cancelled
 // once the run is settled — the exact sequence #223 refused pre-stop.
 import { expect, test } from './helpers/cleanup';
@@ -79,8 +79,8 @@ test.describe('task page stop at a phone viewport', () => {
     await expect(stop).toHaveCount(0, { timeout: 15_000 });
     await expect(verbs.getByTestId('task-verb-dispatch')).toHaveCount(0);
 
-    // A STOP IS NOT A VERDICT: the task keeps its status (RUN LOCK released, task untouched)
-    await expect(page.getByTestId('task-status-badge')).toHaveText('Doing', { timeout: 15_000 });
+    // A STOP STAYS STOPPED: the stopped WORK turn parks the task (RUN LOCK released, park decision-class)
+    await expect(page.getByTestId('task-status-badge')).toHaveText('Blocked', { timeout: 15_000 });
 
     // idempotency: a second stop over the settled run returns ok and lies about
     // nothing (the task id comes from the page we are already on)
@@ -135,9 +135,9 @@ test('drawer stop: renders only while live, settles the run, then cancel complet
   await expect(stop).toHaveCount(0, { timeout: 15_000 });
   await expect(drawer.getByTestId('drawer-verb-dispatch')).toHaveCount(0);
 
-  // the task kept its status through the stop (list row still Doing)
+  // the stopped WORK turn parks the task (list row Blocked until a human resumes it)
   await tasks.navigate('/tasks');
-  await expect(tasks.rowFor(taskTitle)).toContainText('Doing', { timeout: 15_000 });
+  await expect(tasks.rowFor(taskTitle)).toContainText('Blocked', { timeout: 15_000 });
 
   // cancel over the settled run: the RUN LOCK is released, the flow completes
   const drawer2 = await tasks.openWorkflowDrawer(tasks.rowFor(taskTitle));

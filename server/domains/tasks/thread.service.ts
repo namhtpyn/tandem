@@ -164,10 +164,22 @@ async function hasOlderRaw(taskId: string, oldest: { createdAt: Date; id: string
  * Echo dedupe stays window-local by construction: a run always precedes its own
  * echo in (createdAt,id) order, so a cursor boundary can never split an echo from
  * its run — both land on the same page. */
+/** a task edit note rides the relay brief (so the next prompt sees the new ticket) but never the chat thread */
+function isTaskEditNote(payload: unknown): boolean {
+  try {
+    const obj = (typeof payload === 'string' ? JSON.parse(payload) : payload) as { taskEdited?: unknown } | null;
+    return obj?.taskEdited === true;
+  } catch {
+    return false;
+  }
+}
+
 async function pageFromWindow(taskId: string, window: ThreadScanRow[]) {
   // STATUS rows are pipeline chatter (dispatch/review bookkeeping) — never thread items
   // (payload arrives as a raw jsonb string, so the kind check goes through activityKindOf)
-  const visible = window.filter((m) => activityKindOf(m.activityExt?.payload) !== 'status');
+  const visible = window.filter(
+    (m) => activityKindOf(m.activityExt?.payload) !== 'status' && !isTaskEditNote(m.activityExt?.payload),
+  );
 
   const deduped = dropEchoNotes(visible);
 
