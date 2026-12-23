@@ -132,6 +132,7 @@ function scanThreadWindow(taskId: string, before?: { createdAt: Date; id: string
           id: true,
           status: true,
           exitCode: true,
+          attempts: true,
           startedAt: true,
           finishedAt: true,
           employeeId: true,

@@ -14,7 +14,7 @@
     "dev:tunnel": "bun --bun nuxt dev --tunnel",
     "build": "bun --bun nuxt build",
     "start": "NITRO_BUN_IDLE_TIMEOUT=255 bun .output/server/index.mjs",
-    "typecheck": "bun --bun nuxt typecheck",
+    "typecheck": "nuxt typecheck",
     "db:generate": "bun --bun drizzle-kit generate",
     "test": "bun --bun vitest run",
     "test:watch": "bun --bun vitest",

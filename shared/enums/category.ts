@@ -27,3 +27,6 @@ export const CATEGORIES: readonly Category[] = [
   CATEGORY.DONE,
   CATEGORY.CANCELLED,
 ];
+
+/** a status row's `category` arrives as a plain string column — narrow it to the vocabulary */
+export const toCategory = (raw: string | null | undefined) => CATEGORIES.find((c) => c === raw) ?? null;

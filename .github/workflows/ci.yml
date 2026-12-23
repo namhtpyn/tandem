@@ -50,6 +50,11 @@ jobs:
       - run: bun run lint:check
       - run: bun run format:check
       - run: bun run typecheck
+      - name: typecheck self-test # a gate that cannot go red is not a gate
+        run: |
+          printf '<script setup lang="ts">\nconst planted: number = "type error";\n</script>\n\n<template>{{ planted }}</template>\n' > app/components/TypecheckCanary.vue
+          if bun run typecheck; then echo '::error::typecheck passed a planted type error'; exit 1; fi
+          rm app/components/TypecheckCanary.vue
       - run: bun run build
       - run: bun run test:coverage
       - name: Create e2e database

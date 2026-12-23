@@ -74,7 +74,7 @@ async function selfIdOf(context: unknown) {
 }
 
 /** run a workflow action, mapping service errors (all Error) to BAD_REQUEST */
-async function runWorkflow(fn: () => Promise<unknown>) {
+async function runWorkflow<T>(fn: () => Promise<T>) {
   try {
     return await fn();
   } catch (e) {
