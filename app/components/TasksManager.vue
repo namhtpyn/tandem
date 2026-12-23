@@ -10,7 +10,7 @@ import { watchDebounced } from '@vueuse/core';
 import { computed, ref, watch } from 'vue';
 import type { LocationQueryRaw } from 'vue-router';
 
-import { CATEGORY, CHANGE_RESOURCE, RUN_STATUS } from '#shared/enums';
+import { CATEGORY, CHANGE_RESOURCE, RUN_STATUS, toCategory } from '#shared/enums';
 import { nonNull } from '#shared/utils/non-null';
 import {
   cancelReady,
@@ -651,7 +651,7 @@ const {
 // shared server-truth helpers below — submit/cancel render ONLY where the
 // server accepts them (#177)
 const workflowStatusCategory = computed(() =>
-  workflowTask.value ? (statusById.value.get(workflowTask.value.status)?.category ?? null) : null,
+  toCategory(workflowTask.value ? statusById.value.get(workflowTask.value.status)?.category : null),
 );
 // the SAME gates as the task-page verbs (submit = viewer is the human assignee
 // in a working-category status; cancel = owner or assignee in a work state with

@@ -38,11 +38,17 @@ vi.mock('../../server/db/index', async () => {
             if (ids?.some((id) => !isUuid(id))) throw new Error('invalid input syntax for type uuid');
             return ids ? h.users.filter((u) => ids.includes(u.id)) : h.users;
           },
+          findFirst: async (args?: { where?: { id?: { eq?: string } } }) => {
+            const id = args?.where?.id?.eq;
+            return id ? (h.users.find((u) => u.id === id) ?? null) : (h.users[0] ?? null);
+          },
         },
       },
       insert: () => ({
-        values: async (vals: Record<string, unknown>) => {
+        values: (vals: Record<string, unknown>) => {
           h.inserted.push(vals);
+          // insertActivityMessage chains .returning on the message row
+          return { returning: async () => [{ id: 'msg-1' }] };
         },
       }),
       update: (table: unknown) => ({
@@ -173,5 +179,25 @@ describe('reviewer existence at the write edge (#361)', () => {
     h.taskRows = [{ status: 'st-todo', assigneeId: null, reviewers: [PRESENT, `{${PRESENT}}`] }];
     await call(tasksRouter.update, { id: 'task-1', reviewers: [PRESENT] });
     expect(h.updates).toHaveLength(1);
+  });
+});
+
+describe('self-review is refused at the write edge', () => {
+  it('create refuses the assignee as a reviewer — nobody reviews their own work', async () => {
+    await expect(
+      call(tasksRouter.create, { title: 't', assigneeId: PRESENT, reviewers: [PRESENT] }),
+    ).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+      message: 'the assignee cannot review their own work',
+    });
+    expect(h.inserted).toHaveLength(0);
+  });
+  it('update refuses a roster that names the assignee', async () => {
+    h.taskRows = [{ status: 'st-todo', assigneeId: PRESENT, reviewers: [] }];
+    await expect(call(tasksRouter.update, { id: 'task-1', reviewers: [PRESENT] })).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+      message: 'the assignee cannot review their own work',
+    });
+    expect(h.updates).toHaveLength(0);
   });
 });

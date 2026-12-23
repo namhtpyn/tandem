@@ -62,6 +62,8 @@ vi.mock('../../server/db/index', async () => {
       },
     }),
     query: {
+      aiEmployees: { findMany: async () => [{ userId: 'worker-1' }] },
+      employeeSupervisors: { findMany: async () => [] },
       tasks: { findMany: async () => h.taskRows },
       taskStatuses: {
         // honor the caller's predicate (DB-mock predicate law): a mis-wired where

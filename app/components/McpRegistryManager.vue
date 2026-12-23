@@ -320,7 +320,7 @@ const bindingsOpen = ref(false);
 const bindingsRow = ref<{ id: string; name: string } | null>(null);
 const bindingsError = ref<string | null>(null);
 const bindBusy = ref(false);
-const newBindEmployeeId = ref<string | null>(null);
+const newBindEmployeeId = ref<string>();
 const newBindSecretId = ref<string | null>(null);
 
 const bindingsLive = useQuery(
@@ -350,6 +350,9 @@ const bindableEmployeeItems = computed(() =>
     .map((e) => ({ label: e.name, value: e.id })),
 );
 
+/** what the entry connects to: stdio entries carry a command, http ones a url */
+const endpointOf = (row: RegistryRow) => (row.transport === 'stdio' ? row.command : row.url) ?? '';
+
 function openBindings(row: RegistryRow) {
   bindingsRow.value = { id: row.id, name: row.name };
   bindingsError.value = null;
@@ -358,7 +361,7 @@ function openBindings(row: RegistryRow) {
   unbindCandidate.value = null;
   clearCandidate.value = null;
   connectError.value = null;
-  newBindEmployeeId.value = null;
+  newBindEmployeeId.value = undefined;
   newBindSecretId.value = null;
   bindingsOpen.value = true;
 }
@@ -379,7 +382,7 @@ async function bindAgent() {
       serverId: row.id,
       ...(newBindSecretId.value ? { secretId: newBindSecretId.value } : {}),
     });
-    newBindEmployeeId.value = null;
+    newBindEmployeeId.value = undefined;
     newBindSecretId.value = null;
     await bindingsLive.refetch();
   } catch (e) {
@@ -513,14 +516,11 @@ function askUnbind(b: ServerBindingRow) {
         </span>
       </template>
       <template #url-cell="{ row }">
-        <span
-          class="text-dimmed block max-w-64 truncate font-mono text-xs"
-          :title="row.original.transport === 'stdio' ? row.original.command : row.original.url"
-        >
+        <span class="text-dimmed block max-w-64 truncate font-mono text-xs" :title="endpointOf(row.original)">
           <UBadge v-if="row.original.transport === 'stdio'" color="neutral" variant="subtle" size="sm" class="mr-1">
             stdio
           </UBadge>
-          {{ row.original.transport === 'stdio' ? row.original.command : row.original.url }}
+          {{ endpointOf(row.original) }}
         </span>
       </template>
       <template #notes-cell="{ row }">
@@ -605,7 +605,7 @@ function askUnbind(b: ServerBindingRow) {
                   OAuth
                 </UBadge>
               </p>
-              <p class="text-dimmed mt-1 truncate font-mono text-xs" :title="row.url">{{ row.url }}</p>
+              <p class="text-dimmed mt-1 truncate font-mono text-xs" :title="endpointOf(row)">{{ endpointOf(row) }}</p>
             </div>
             <UBadge :color="row.bindingCount > 0 ? 'primary' : 'neutral'" variant="subtle" size="sm">
               {{ row.bindingCount }}
@@ -997,7 +997,9 @@ function askUnbind(b: ServerBindingRow) {
                   class="w-44"
                   :disabled="bindBusy"
                   :aria-label="`Credential for ${b.employeeName}`"
-                  @update:model-value="(v: string | null) => (v === null ? askClearCredential(b) : setCredential(b, v))"
+                  @update:model-value="
+                    (v: string | null | undefined) => (v ? setCredential(b, v) : askClearCredential(b))
+                  "
                 />
                 <UButton
                   v-if="b.authKind === 'oauth'"

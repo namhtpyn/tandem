@@ -12,7 +12,7 @@ import { FLAG_TASKS_TURN_DURATIONS } from '#shared/flags';
 import { nonNull } from '#shared/utils/non-null';
 import { attachmentUrl, employeeAvatarUrl } from '~/utils/api-urls';
 import { formatWhenShort, turnDurationLabel } from '~/utils/format-when';
-import type { EmployeeRow, TaskRow, ThreadPage, ThreadRow } from '~/utils/orpc-types';
+import type { EmployeeRow, TaskRowFull, ThreadPage, ThreadRow } from '~/utils/orpc-types';
 import { activityNotes, buildThread, parseRunEnvelope } from '~/utils/task-thread';
 import type { ThreadItem } from '~/utils/task-thread';
 import { parseTaskText } from '~/utils/task-tokens';
@@ -25,7 +25,7 @@ import {
   type AgentRunStatus,
 } from '~/utils/ui-labels';
 
-const props = defineProps<{ task: TaskRow }>();
+const props = defineProps<{ task: TaskRowFull }>();
 
 const { $orpc, $client } = useNuxtApp();
 
@@ -127,7 +127,7 @@ function transcriptOf(item: ThreadItem): string {
 /** prompt text for a run turn: always fetched on demand (never in snapshots) */
 function promptOf(item: ThreadItem): string | null {
   if (item.kind !== 'run') return null;
-  return item.prompt ?? transcripts.value.get(item.id)?.prompt ?? null;
+  return transcripts.value.get(item.id)?.prompt ?? null;
 }
 function toggleOutput(item: ThreadItem, open: boolean) {
   if (item.kind !== 'run') return;
@@ -188,13 +188,12 @@ const thread = computed<ThreadItem[]>(() =>
       output: r.output ?? null,
       hasOutput: r.hasOutput ?? false,
       hasPrompt: r.hasPrompt ?? false,
-      prompt: r.prompt ?? null,
       body: r.body,
       agentName: r.agentName,
       authorId: r.authorId ?? null,
       authorName: r.authorName ?? null,
       exitCode: r.exitCode,
-      attempts: r.attempts ?? 1,
+      attempts: r.attempts,
       startedAt: r.startedAt,
       finishedAt: r.finishedAt ?? null,
     })),

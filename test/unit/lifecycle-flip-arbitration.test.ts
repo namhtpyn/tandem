@@ -134,7 +134,11 @@ vi.mock('../../server/db/index', async () => {
             return id ? h.statuses.filter((s) => s.id === id) : h.statuses;
           },
         },
-        aiEmployees: { findFirst: async () => ({ userId: 'worker-1' }) },
+        aiEmployees: {
+          findFirst: async () => ({ userId: 'worker-1' }),
+          findMany: async () => [{ userId: 'worker-1' }],
+        },
+        employeeSupervisors: { findMany: async () => [] },
       },
     },
   };

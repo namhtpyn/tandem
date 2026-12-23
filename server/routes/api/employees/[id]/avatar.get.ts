@@ -61,7 +61,8 @@ export default defineEventHandler(async (event) => {
     return '';
   }
   setResponseHeader(event, 'content-type', `image/${mime}`);
-  setResponseHeader(event, 'cache-control', 'private, max-age=31536000, immutable');
+  // no-cache + ETag: a replaced avatar revalidates instead of staying stale for a year
+  setResponseHeader(event, 'cache-control', 'private, no-cache');
   setResponseHeader(event, 'etag', etag);
   return body;
 });

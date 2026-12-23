@@ -146,7 +146,8 @@ export function useWorkflowActions(taskId: () => string | null | undefined) {
     let ok = false;
     try {
       const input = { taskId: id, ...extra };
-      const result = await {
+      // the verb table returns a different shape per action; only `note` reads its result
+      const result: unknown = await {
         dispatch: () => $client.tasks.dispatch({ taskId: input.taskId }),
         note: () => $client.tasks.note({ ...input, body: nonNull(input.body) }),
         // body is optional server-side (submitResult defaults it) — an empty note is fine

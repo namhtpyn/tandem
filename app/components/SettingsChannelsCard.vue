@@ -86,15 +86,15 @@ const form = reactive<{
   kind: string;
   enabled: boolean;
   homeserverUrl: string;
-  tokenSecretId: string | null;
-  defaultAssigneeId: string | null;
+  tokenSecretId: string | undefined;
+  defaultAssigneeId: string | undefined;
   bindings: Binding[];
 }>({
   kind: '',
   enabled: true,
   homeserverUrl: '',
-  tokenSecretId: null,
-  defaultAssigneeId: null,
+  tokenSecretId: undefined,
+  defaultAssigneeId: undefined,
   bindings: [],
 });
 // loose frontend schema (repo law): presence only — the server re-validates
@@ -120,8 +120,8 @@ function openEditor(entry?: ChannelEntry) {
   form.kind = entry?.kind ?? (data.value?.kinds.length === 1 ? (data.value?.kinds[0] as string) : '');
   form.enabled = entry?.enabled ?? true;
   form.homeserverUrl = entry?.homeserverUrl ?? '';
-  form.tokenSecretId = entry?.tokenSecretId ?? null;
-  form.defaultAssigneeId = entry?.defaultAssigneeId ?? null;
+  form.tokenSecretId = entry?.tokenSecretId;
+  form.defaultAssigneeId = entry?.defaultAssigneeId ?? undefined;
   form.bindings = entry?.bindings.map((b) => ({ ...b })) ?? [];
   message.value = '';
   editorOpen.value = true;

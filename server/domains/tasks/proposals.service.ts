@@ -54,14 +54,6 @@ export async function supervisionChain(employeeId: string, ex: DbExecutor = db) 
   return chain;
 }
 
-async function firstSupervisor(employeeId: string, ex: DbExecutor = db) {
-  const rows = await asDb(ex)
-    .select({ supervisorId: employeeSupervisors.supervisorId })
-    .from(employeeSupervisors)
-    .where(eq(employeeSupervisors.employeeId, employeeId));
-  return rows[0]?.supervisorId ?? null;
-}
-
 async function findByName(name: string | undefined, ex: DbExecutor = db) {
   if (!name) return null;
   const rows = await asDb(ex)
@@ -91,17 +83,20 @@ async function logActivity(
 }
 
 /** the slice of the task row the confirm flow touches */
-type ConfirmTask = { id: string; ownerId: string | null; createdBy: string | null; assigneeId: string | null };
+type ConfirmTask = {
+  id: string;
+  ownerId: string | null;
+  createdBy: string | null;
+  assigneeId: string | null;
+  reviewers?: string[];
+};
 
 /** resolve a proposed assignee: inside the agent's chain -> as proposed, outside -> its supervisor */
-async function resolveAssignee(item: SubtaskItem, task: ConfirmTask, events: string[], ex: DbExecutor) {
+async function resolveAssignee(item: SubtaskItem, ex: DbExecutor) {
   const proposed = await findByName(item.assigneeName, ex);
-  if (!proposed || !task.assigneeId) return { assigneeId: null, escalated: false };
-  const chain = await supervisionChain(task.assigneeId, ex);
-  if (chain.has(proposed.id)) return { assigneeId: proposed.id, escalated: false };
-  events.push(`"${item.assigneeName}" is outside ${'the agent'}'s chain → escalated to supervisor`);
-  const supervisor = (await firstSupervisor(task.assigneeId, ex)) ?? task.ownerId ?? task.createdBy;
-  return { assigneeId: supervisor, escalated: true };
+  // the proposed assignee is kept: in-chain routing auto-executes at settle, an
+  // outside-chain one only ever reaches here after a human approved it
+  return proposed ? { assigneeId: proposed.id, escalated: false } : { assigneeId: null, escalated: false };
 }
 
 /** create one child task from a proposed subtask */
@@ -123,7 +118,7 @@ async function createSubtask(
       status: STATUS.todo,
       assigneeId,
       ownerId: task.ownerId ?? task.createdBy,
-      reviewers: [],
+      reviewers: (task.reviewers ?? []).filter((r) => r !== assigneeId),
       parentTaskId: task.id,
       createdBy: confirmedBy,
     });
@@ -142,7 +137,7 @@ async function executeSubtasks(
   afterCommit: AfterCommitQueue,
 ) {
   for (const item of payload.items ?? []) {
-    const { assigneeId, escalated } = await resolveAssignee(item, task, events, ex);
+    const { assigneeId, escalated } = await resolveAssignee(item, ex);
     const childId = await createSubtask(task, item, assigneeId, confirmedBy, ex);
     if (assigneeId)
       await recordAssignment(childId, assigneeId, escalated ? 'subtask-escalated' : 'subtask', confirmedBy, ex);
@@ -185,25 +180,6 @@ async function doReassign(
   );
 }
 
-async function escalateReassignToSupervisor(
-  task: ConfirmTask,
-  target: { id: string },
-  targetName: string | undefined,
-  reason: string,
-  confirmedBy: string,
-  events: string[],
-  ex: DbExecutor,
-) {
-  if (!task.assigneeId) return false;
-  const chain = await supervisionChain(task.assigneeId, ex);
-  if (chain.has(target.id)) return false;
-  const sup = await firstSupervisor(task.assigneeId, ex);
-  if (!sup) return false;
-  events.push(`target outside the agent's chain → escalated to supervisor`);
-  await doReassign(task.id, sup, confirmedBy, reason, `escalated from ${targetName}`, ex);
-  return true;
-}
-
 /**
  * Confirm a proposal: the claim, the side effects and the decision note run in ONE
  * transaction. The claim is a conditional UPDATE (status must still be PROPOSED) —
@@ -234,7 +210,7 @@ export async function confirmProposal(proposalId: string, confirmedBy: string, n
     const task = nonNull(
       (
         await tx.query.tasks.findMany({
-          columns: { id: true, ownerId: true, createdBy: true, assigneeId: true },
+          columns: { id: true, ownerId: true, createdBy: true, assigneeId: true, reviewers: true },
           where: { id: { eq: p.taskId } },
           orderBy: { createdAt: 'asc' },
         })
@@ -242,7 +218,6 @@ export async function confirmProposal(proposalId: string, confirmedBy: string, n
     );
 
     const events: string[] = [];
-    let escalated = false;
     if (p.kind === PROPOSAL_KIND.SUBTASKS) {
       await executeSubtasks(task, p.payload as { items?: SubtaskItem[] }, confirmedBy, events, tx, afterCommit);
     } else if (p.kind === PROPOSAL_KIND.REASSIGN) {
@@ -257,25 +232,28 @@ export async function confirmProposal(proposalId: string, confirmedBy: string, n
       const payload = p.payload as { targetName?: string; reason?: string };
       const target = await findByName(payload.targetName, tx);
       if (!target) throw new Error(`employee "${payload.targetName}" not found`);
-      escalated = await escalateReassignToSupervisor(
-        task,
-        target,
-        payload.targetName,
-        payload.reason ?? '',
-        confirmedBy,
-        events,
-        tx,
-      );
-      if (!escalated) {
-        // loop guard: refuse a target who held the ticket recently (ping-pong)
-        const recent = await recentAssignees(task.id, 2, tx);
-        if (recent.includes(target.id)) throw new Error('loop guard: that person held this task recently');
-        await doReassign(task.id, target.id, confirmedBy, payload.reason ?? '', '', tx);
-        events.push(`reassigned to ${payload.targetName}`);
-      }
+      // loop guard: refuse a target who held the ticket recently (ping-pong)
+      const recent = await recentAssignees(task.id, 2, tx);
+      if (recent.includes(target.id)) throw new Error('loop guard: that person held this task recently');
+      await doReassign(task.id, target.id, confirmedBy, payload.reason ?? '', '', tx);
+      events.push(`reassigned to ${payload.targetName}`);
+      // APPROVED HANDOFF: the person a human approved gets the task, and it reopens for them
+      await asDb(tx)
+        .update(tasks)
+        .set({
+          status: STATUS.todo,
+          preBlockStatus: null,
+          parkFromStatus: null,
+          parkRearmAttempts: 0,
+          parkRearmAfter: null,
+          failStreak: 0,
+          dispatchAfter: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(tasks.id, task.id));
     } else throw new Error(`unknown proposal kind ${p.kind}`);
 
-    const summary = escalated ? [...events, `reassigned to supervisor (escalation)`].join('; ') : events.join('; ');
+    const summary = events.join('; ');
     await tx
       .update(taskProposals)
       .set({ decisionNote: note || summary })
@@ -341,19 +319,20 @@ export async function recordProposals(
   runId: string,
   authorId: string,
   payloads: Array<ProposalPayload>,
-) {
+): Promise<{ reassigned: boolean }> {
+  let reassigned = false;
   const taskRow = (
     await db.select({ status: tasks.status, assigneeId: tasks.assigneeId }).from(tasks).where(eq(tasks.id, taskId))
   )[0];
   // a terminal or vanished task takes nothing from a run that settled late —
   // CATEGORY-GATE LAW (#336): a custom terminal status is settled too
-  if (!taskRow) return;
+  if (!taskRow) return { reassigned };
   const statusRows = await db.query.taskStatuses.findMany({
     columns: { id: true, category: true },
     where: { id: { eq: taskRow.status } },
   });
   const statusCategory = statusRows.find((r) => r.id === taskRow.status)?.category;
-  if (statusCategory === CATEGORY.DONE || statusCategory === CATEGORY.CANCELLED) return;
+  if (statusCategory === CATEGORY.DONE || statusCategory === CATEGORY.CANCELLED) return { reassigned };
   // stale author = the task moved to someone else while the run flew: no auto-execution
   const staleAuthor = taskRow.assigneeId !== null && taskRow.assigneeId !== authorId;
   const chain = await supervisionChain(authorId);
@@ -394,6 +373,7 @@ export async function recordProposals(
           kind: payload.kind,
           auto: true,
         });
+        if (payload.kind === PROPOSAL_KIND.REASSIGN) reassigned = true;
         continue;
       } catch {
         /* loop guard or missing target: fall through, stays proposed */
@@ -405,4 +385,5 @@ export async function recordProposals(
         : `proposed reassigning to ${payload.targetName}${payload.reason ? ` — ${payload.reason}` : ''}`;
     await logActivity(taskId, null, summary, { proposal: true, kind: payload.kind });
   }
+  return { reassigned };
 }

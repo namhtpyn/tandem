@@ -227,7 +227,7 @@ watch(
     // surface's openBindings reset; unbind on an oauth binding revokes tokens)
     unbindCandidate.value = null;
     probeResults.value = {};
-    newBindingServerId.value = null;
+    newBindingServerId.value = undefined;
     newBindingSecretId.value = null;
     mcpError.value = null;
     oauthConnectError.value = null;
@@ -360,7 +360,7 @@ const mcpBindings = computed<McpBindingRow[]>(() => unref(mcpBindingsLive.data)?
 const mcpLoading = ref(false);
 const mcpBusy = ref(false);
 const mcpError = ref<string | null>(null);
-const newBindingServerId = ref<string | null>(null);
+const newBindingServerId = ref<string>();
 const newBindingSecretId = ref<string | null>(null);
 const probingServerId = ref<string | null>(null);
 const unbindCandidate = ref<string | null>(null);
@@ -399,7 +399,7 @@ async function addBinding() {
       serverId,
       ...(newBindingSecretId.value ? { secretId: newBindingSecretId.value } : {}),
     });
-    newBindingServerId.value = null;
+    newBindingServerId.value = undefined;
     newBindingSecretId.value = null;
     await refetchBindings();
   } catch (e) {

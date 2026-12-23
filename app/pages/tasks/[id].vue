@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 
-import { CATEGORIES, CATEGORY, CHANGE_RESOURCE, RUN_STATUS } from '#shared/enums';
+import { toCategory, CATEGORY, CHANGE_RESOURCE, RUN_STATUS } from '#shared/enums';
 import type { Category } from '#shared/enums';
 // Task detail — Paperclip-style layout: chat-like main content (description bubble,
 // run turns, activity notes, composer at the bottom) + right sidebar with task info
@@ -53,11 +53,9 @@ const statusById = computed(() => new Map(statuses.value.map((x) => [x.id, x])))
 
 // category (not the seeded uuid) decides the workflow gates: custom statuses in
 // the working/waiting_answer/in_review categories behave like the seeded ones
-const taskStatusCategory = computed<Category | null>(() => {
-  const raw = task.value ? statusById.value.get(task.value.status)?.category : null;
-  // server sends a plain string column — narrow to the workflow vocabulary
-  return CATEGORIES.find((c) => c === raw) ?? null;
-});
+const taskStatusCategory = computed(() =>
+  toCategory(task.value ? statusById.value.get(task.value.status)?.category : null),
+);
 
 // review verdicts are an explicit-reviewer surface — nobody else sees the box.
 // Gate on ids, never names: a name is display data and two employees can share it.

@@ -103,8 +103,8 @@ test('a settled DONE run on a channel-mapped task lands its reply in channel_out
       thread_ref: `!room:${tag}:example.org`,
       processed_at: null,
     });
+  // the relay carries the settled RESULT body (the envelope's text), not the transcript tail
   expect(relayBody).toContain('RESULT: task complete as requested');
-  expect(relayBody).toContain('working: step 3/3');
   const rows = await sql`
     select count(*)::int as n from channel_outbox where task_id = ${taskId}
   `;

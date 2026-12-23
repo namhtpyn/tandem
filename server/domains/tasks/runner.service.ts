@@ -1,5 +1,5 @@
 import { consola } from 'consola';
-import { and, desc, eq, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 
 import { PROPOSAL_KIND } from '#shared/enums';
 import type { RoutingProposal } from '#shared/run-verdict';
@@ -49,6 +49,8 @@ import { getRunTimeoutMs } from '../settings/settings.service';
 
 // failure backoff ladder: consecutive failures -> wait before the next claim
 const BACKOFF_STEPS_MS = [60_000, 5 * 60_000, 15 * 60_000]; // 1min, 5min, 15min cap
+/** consecutive failed work attempts before the task parks for a human — the ladder is bounded */
+export const WORK_FAIL_CEILING = 4;
 
 /** quota/limit signatures in run output jump straight to the longest backoff tier */
 const QUOTA_PATTERN =
@@ -179,7 +181,18 @@ export async function steerRun(taskId: string, text: string): Promise<'steered' 
   const runId = await runningRunIdForTask(taskId);
   if (!runId) return 'stopped';
   const steer = liveSteers.get(runId);
-  if (!steer) return 'refused';
+  if (!steer) {
+    // the run is live but its turn has not connected yet — the note rides the frozen
+    // prompt the turn reads at start, so a message sent during the connect wait is kept
+    const appended = await db
+      .update(taskRuns)
+      .set({
+        prompt: sql`coalesce(${taskRuns.prompt}, '') || ${`\n\nMESSAGE FROM THE USER (sent while you were getting ready):\n${text}`}`,
+      })
+      .where(and(eq(taskRuns.id, runId), eq(taskRuns.status, RUN_STATUS.RUNNING)))
+      .returning({ id: taskRuns.id });
+    return appended.length ? 'steered' : 'refused';
+  }
   const ok = await steer(text).catch(() => false);
   if (!ok) liveSteers.delete(runId);
   return ok ? 'steered' : 'refused';
@@ -273,8 +286,18 @@ export async function stopRunForTask(taskId: string, actorId: string): Promise<{
       await rearmUndeliveredCorrection(taskId, runId);
       const { parkRound } = await import('./review.service');
       await parkRound(taskId, 'review turn stopped — needs a human', { rearmable: false });
+      return { ok: true, stopped: true };
     }
   }
+  // a stopped WORK run: the sweep must not bounce it back into the agent — the task parks until a human resumes it
+  await parkWorkTask(
+    taskId,
+    runId,
+    'stopped — the task waits for a human: send a message or move its status to resume',
+    {
+      stopped: true,
+    },
+  );
   return { ok: true, stopped: true };
 }
 
@@ -340,6 +363,19 @@ async function logRun(
   // an activity publish before createRunMessage lets the thread cache rebuild
   // without the run bubble and then keep that stale snapshot
   if (opts.publishActivity !== false) await publishChange(CHANGE_RESOURCE.TASK_ACTIVITY, CHANGE_ACTION.CREATE);
+}
+
+/** a note that lands in the thread (never a run card): relayed to the reader's next prompt */
+async function logActivityNote(
+  taskId: string,
+  authorId: string | null,
+  body: string,
+  meta: Record<string, unknown> = {},
+) {
+  const { insertActivityMessage } = await import('./thread.service');
+  await insertActivityMessage({ taskId, authorId, body, payload: { kind: 'NOTE', ...meta } });
+  await publishChange(CHANGE_RESOURCE.TASK_ACTIVITY, CHANGE_ACTION.CREATE);
+  await publishChange(CHANGE_RESOURCE.TASKS, CHANGE_ACTION.UPDATE);
 }
 
 /** PROMPT-INLINE IMAGES (SPEC 2026-10-31): read the split's selected input images
@@ -1058,7 +1094,7 @@ async function loadPlanAndBrief(taskId: string, opts?: DispatchOpts) {
     // this prompt — no rebuild at retry time. Review turns compose through the SAME
     // buildBrief in review mode (org, company, task-under-review, relay, submitted
     // result, collected evidence, verdict contract — one composer, no parallel system).
-    const briefData = await loadBriefData(taskId, plan.ai.userId);
+    const briefData = await loadBriefData(taskId, plan.ai.userId, { review: Boolean(plan.review) });
     let reviewCtx: { resultBody: string; verdictsSoFar: string[]; correction?: boolean } | undefined;
     if (plan.review) {
       const { verdictsSoFarFor } = await import('./review.service');
@@ -1072,6 +1108,7 @@ async function loadPlanAndBrief(taskId: string, opts?: DispatchOpts) {
       ...briefData,
       outDir: `~/.tandem/${taskId}/attachments/out/`,
       review: reviewCtx,
+      workCorrection: opts?.verdictCorrection === true && !plan.review,
     });
     return { plan, brief };
   } catch (e) {
@@ -1150,6 +1187,28 @@ export async function createRun(
 /** settle a failed run's TASK side: bounce to ready under the fail-streak ladder so
  * the NEXT dispatch intent waits. Only the latest run of a still-doing task may
  * bounce it — a cancelled/done/waiting-answer/in-review task is never resurrected. */
+/** a work task that cannot continue on its own parks on its owner (blocked, origin kept, no auto re-arm) */
+async function parkWorkTask(taskId: string, runId: string, why: string, meta: Record<string, unknown> = {}) {
+  const cats = await db.query.taskStatuses.findMany({ columns: { id: true, category: true } });
+  const workingIds = cats.filter((c) => c.category === CATEGORY.WORKING).map((c) => c.id);
+  if (workingIds.length === 0) return false;
+  const parked = await db
+    .update(tasks)
+    .set({
+      status: STATUS.blocked,
+      parkFromStatus: sql`${tasks.status}`,
+      preBlockStatus: null,
+      parkRearmAttempts: 0,
+      parkRearmAfter: null,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(tasks.id, taskId), inArray(tasks.status, workingIds)))
+    .returning({ id: tasks.id });
+  if (!parked.length) return false;
+  await logActivityNote(taskId, null, why, { workPark: true, runId, ...meta });
+  return true;
+}
+
 async function bounceTaskAfterRun(taskId: string, runId: string, output: string) {
   const current = (
     await db.query.tasks.findMany({
@@ -1170,6 +1229,28 @@ async function bounceTaskAfterRun(taskId: string, runId: string, output: string)
   });
   if (catRows.find((r) => r.id === current.status)?.category !== CATEGORY.WORKING) return;
   const streak = current.failStreak + 1;
+  if (streak >= WORK_FAIL_CEILING) {
+    const parked = await db
+      .update(tasks)
+      .set({
+        status: STATUS.blocked,
+        parkFromStatus: current.status,
+        preBlockStatus: null,
+        parkRearmAttempts: 0,
+        parkRearmAfter: null,
+        failStreak: streak,
+        dispatchAfter: null,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(tasks.id, taskId), eq(tasks.status, current.status)))
+      .returning({ id: tasks.id });
+    if (!parked.length) return;
+    await logActivityNote(taskId, null, `gave up after ${streak} failed attempts — parked for a human`, {
+      workFailCeiling: true,
+      streak,
+    });
+    return;
+  }
   const waitMs = backoffFor(streak, output);
   const bounced = await db
     .update(tasks)
@@ -1569,6 +1650,98 @@ async function settleFailureArm(
 /** settle a DONE run: parse the envelope, route proposals, submit the result (or
  * park the task on a question / a verdict-less review). Returns 'backoff' when the
  * settle itself failed (the task ladder stays armed). */
+/** the LAST JSON lines decide the turn: parse the verdict from the buffer's tail */
+async function readTurnEnvelopes(plan: { review?: unknown }, buffer: string) {
+  const { parseRunEnvelope, parseReviewEnvelope } = await import('#shared/run-verdict');
+  const rejoin = (out: string) => out.split('\n').slice(-3).join('');
+  return {
+    reviewEnvelope: plan.review ? (parseReviewEnvelope(buffer) ?? parseReviewEnvelope(rejoin(buffer))) : null,
+    workEnvelope: plan.review ? null : (parseRunEnvelope(buffer) ?? parseRunEnvelope(rejoin(buffer))),
+  };
+}
+
+/** a work turn that ended without a result envelope: one bounded correction, then a park for a human */
+async function settleResultlessWork(taskId: string, runId: string, employeeId: string) {
+  if (!(await workCorrectionPending(taskId, employeeId))) {
+    await requestWorkCorrection(taskId, runId);
+    return;
+  }
+  await parkWorkTask(taskId, runId, 'work turn ended without a result envelope twice — needs a human', {
+    workVerdictless: true,
+  });
+}
+
+/** the agent handed the task to another agent mid-run: there is nothing to submit as the old
+ * assignee — the task reopens for its new one */
+async function reopenAfterHandoff(taskId: string, fromEmployeeId: string) {
+  await db
+    .update(tasks)
+    .set({ status: STATUS.todo, dispatchAfter: null, failStreak: 0, updatedAt: new Date() })
+    .where(and(eq(tasks.id, taskId), ne(tasks.assigneeId, fromEmployeeId)));
+  await publishChange(CHANGE_RESOURCE.TASKS, CHANGE_ACTION.UPDATE);
+}
+
+/** has a correction already been asked for since the last work run that produced a result? */
+async function workCorrectionPending(taskId: string, employeeId: string): Promise<boolean> {
+  const rows = await db.query.taskMessages.findMany({
+    columns: { createdAt: true },
+    where: { taskId: { eq: taskId } },
+    orderBy: { createdAt: 'desc' },
+    limit: 50,
+    with: { activityExt: { columns: { payload: true } } },
+  });
+  const marker = rows.find(
+    (m) => (m.activityExt?.payload as { workCorrection?: boolean } | null)?.workCorrection === true,
+  );
+  if (!marker) return false;
+  const { parseRunEnvelope } = await import('#shared/run-verdict');
+  const laterRuns = await db
+    .select({ output: taskRuns.output })
+    .from(taskRuns)
+    .innerJoin(taskMessages, eq(taskMessages.id, taskRuns.messageId))
+    .where(
+      and(
+        eq(taskMessages.taskId, taskId),
+        eq(taskRuns.employeeId, employeeId),
+        eq(taskRuns.status, RUN_STATUS.DONE),
+        gte(taskRuns.startedAt, marker.createdAt),
+      ),
+    );
+  return !laterRuns.some((r) => parseRunEnvelope(r.output) !== null);
+}
+
+/** flip the task back to ready and re-dispatch the same employee once with a correction block */
+async function requestWorkCorrection(taskId: string, runId: string) {
+  const current = (
+    await db.query.tasks.findMany({
+      columns: { status: true },
+      where: { id: { eq: taskId } },
+      orderBy: { createdAt: 'asc' },
+    })
+  )[0];
+  if (!current) return;
+  const flipped = await db
+    .update(tasks)
+    .set({ status: STATUS.todo, dispatchAfter: null, updatedAt: new Date() })
+    .where(and(eq(tasks.id, taskId), eq(tasks.status, current.status)))
+    .returning({ id: tasks.id });
+  if (!flipped.length) return;
+  await logActivityNote(
+    taskId,
+    null,
+    'work turn ended without a result envelope — re-dispatched once with a correction',
+    {
+      workCorrection: true,
+    },
+  );
+  try {
+    await dispatchTask(taskId, env.TANDEM_PUBLIC_URL ?? 'http://localhost:3000', { verdictCorrection: true });
+  } catch (e) {
+    consola.warn(`work correction dispatch failed for task ${taskId}:`, e instanceof Error ? e.message : e);
+    await bounceTaskAfterRun(taskId, runId, 'correction dispatch failed');
+  }
+}
+
 async function settleDoneRun(
   taskId: string,
   runId: string,
@@ -1577,27 +1750,28 @@ async function settleDoneRun(
   runStartedAt: Date,
   opts: { replay?: boolean } = {},
 ): Promise<'settled' | 'backoff' | 'skipped'> {
-  const { parseRunEnvelope, parseReviewEnvelope } = await import('#shared/run-verdict');
-  // the ACP 400-char force-flush splits ONE long JSON verdict into adjacent buffer
-  // lines; rejoin the last 3 lines with NO separator (the newline was a flush
-  // artifact — a '\n' join would re-split identically) once before falling back.
-  // REVIEW turns parse the REVIEW vocabulary (strict — legacy result/blocked kinds
-  // are unknown here and read as verdict-less).
-  const rejoin = (out: string) => out.split('\n').slice(-3).join('');
-  const reviewEnvelope = plan.review ? (parseReviewEnvelope(buffer) ?? parseReviewEnvelope(rejoin(buffer))) : null;
-  const workEnvelope = plan.review ? null : (parseRunEnvelope(buffer) ?? parseRunEnvelope(rejoin(buffer)));
+  const { reviewEnvelope, workEnvelope } = await readTurnEnvelopes(plan, buffer);
 
   // routing folded into the envelope (owner ruling 2026-10-26): proposals are read
   // ONLY from the agent's own verdict line — echoed task content can never route.
   // REVIEW runs are exempt: a reviewer's envelope must never route work — recording
   // proposals on the REVIEWER's chain could self-reassign the task to the reviewer.
+  if (!plan.review && !workEnvelope) {
+    await settleResultlessWork(taskId, runId, plan.ai.userId);
+    return 'settled';
+  }
   if (!plan.review) {
     const payloads = envelopeProposals(workEnvelope);
     if (payloads.length) {
+      let reassigned = false;
       try {
-        await recordProposals(taskId, runId, plan.ai.userId, payloads);
+        reassigned = (await recordProposals(taskId, runId, plan.ai.userId, payloads)).reassigned;
       } catch {
         /* proposal recording is best-effort */
+      }
+      if (reassigned) {
+        await reopenAfterHandoff(taskId, plan.ai.userId);
+        return 'settled';
       }
     }
   }
@@ -1884,6 +2058,28 @@ type ExecAttempt = {
   resultBody?: string;
   verdictCorrection?: boolean;
 };
+/** a note sent between the turn's start and its session opening: hand it to the open session */
+async function flushConnectingNotes(
+  taskId: string,
+  runStartedAt: Date,
+  openedAt: Date,
+  steer: (text: string) => Promise<boolean>,
+) {
+  const rows = await db.query.taskMessages.findMany({
+    columns: { id: true, body: true, createdAt: true, authorId: true },
+    where: { taskId: { eq: taskId }, createdAt: { gte: runStartedAt, lt: openedAt } },
+    orderBy: { createdAt: 'asc' },
+    limit: 20,
+    with: { activityExt: { columns: { payload: true } } },
+  });
+  for (const m of rows) {
+    if (!m.authorId || !m.body.trim()) continue;
+    const payload = (m.activityExt?.payload ?? null) as { kind?: unknown } | null;
+    if (typeof payload?.kind !== 'string' || payload.kind.toLowerCase() !== 'note') continue;
+    await steer(m.body).catch(() => false);
+  }
+}
+
 type PreTryRow = NonNullable<Awaited<ReturnType<typeof runnableRowOrSettled>>>;
 
 /** PRE-TRY WINDOW load (#291 r1 review): plan load, frozen brief, brief data, MCP
@@ -1900,7 +2096,7 @@ async function loadPreTryWindow(runId: string, taskId: string, row: PreTryRow, a
       : await loadDispatchPlan(taskId);
     // THE drift fix: the prompt is the one frozen at createRun — never rebuilt here
     const brief = nonNull(row.prompt, 'run prompt (frozen at createRun)');
-    const briefData = await loadBriefData(taskId, plan.ai.userId);
+    const briefData = await loadBriefData(taskId, plan.ai.userId, { review: Boolean(plan.review) });
     // MCP DISPATCH INJECTION (#270): the employee's bindings ride EVERY dispatch —
     // decrypted server-side here, serialized onto session/new + session/resume by
     // acp.client; the fake path prints the plan (server NAMES only, never credentials)
@@ -1958,6 +2154,13 @@ export async function executeRun(
   const taskId = nonNull(guarded.message).taskId;
   const { plan, brief, briefData, mcpServers, writer } = await loadPreTryWindow(runId, taskId, guarded, attempt);
   const { onLine } = writer;
+  // a run queued behind a busy worker has not started yet: the timeout runs from the real
+  // turn start, so a queued review turn never times out before its turn begins
+  const turnStart = new Date();
+  await db
+    .update(taskRuns)
+    .set({ startedAt: turnStart })
+    .where(and(eq(taskRuns.id, runId), eq(taskRuns.status, RUN_STATUS.RUNNING)));
 
   // turnStarted marks the point of no return for retries: once the ACP stream is
   // open the agent may have begun acting on the prompt — a failure past it is a
@@ -2020,10 +2223,13 @@ export async function executeRun(
     const acp = await runAcpTurn({
       stream,
       onSessionOpen: ({ steer, stop }) => {
+        const openedAt = new Date();
         liveSteers.set(runId, steer);
         // STOP-RUN VERB (#229): the stop hook rides the same TRANSIENT lifecycle —
         // registered at session open, deleted with the steer hook in the finally
         liveStops.set(runId, stop);
+        // notes sent while the turn was still connecting never met the steer hook
+        void flushConnectingNotes(taskId, turnStart, openedAt, steer).catch(() => {});
       },
       /* v8 ignore next -- the review-resume arm runs on real ACP review turns;
        * unit coverage drives review turns through the fake runner */

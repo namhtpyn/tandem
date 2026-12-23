@@ -414,7 +414,7 @@ describe('writer.finish settle arbitration (#286)', () => {
     // wedge "swallowing it here then resetting failStreak wedged the task".
     h.failSubmit = true;
     const writer = createRunWriter('run-1', '', 'msg-1');
-    writer.onLine('all work complete');
+    writer.onLine('{"kind":"result","body":"all work complete"}');
     await writer.finish('task-1', RUN_STATUS.DONE, 0, { ai: { userId: 'agent-1' } });
     await drain();
     expect(h.envelopeSettles).toBe(1); // the settle was attempted
@@ -454,7 +454,7 @@ describe('writer.finish settle arbitration (#286)', () => {
   it('a lost CAS on the DONE branch skips the envelope settle (no submitResult)', async () => {
     h.casWins = false;
     const writer = createRunWriter('run-1', '', 'msg-1');
-    writer.onLine('all work complete');
+    writer.onLine('{"kind":"result","body":"all work complete"}');
     await writer.finish('task-1', RUN_STATUS.DONE, 0, { ai: { userId: 'agent-1' } });
     await drain(); // a fire-and-forget settle must land on the counter before the read
     expect(h.envelopeSettles).toBe(0);
@@ -465,7 +465,7 @@ describe('writer.finish settle arbitration (#286)', () => {
 
   it('a won CAS on the DONE branch settles the envelope exactly once, INSIDE the awaited settle', async () => {
     const writer = createRunWriter('run-1', '', 'msg-1');
-    writer.onLine('all work complete');
+    writer.onLine('{"kind":"result","body":"all work complete"}');
     // await-discipline pin: submitResult must fire while finish() is still pending
     // (settle BEFORE the publishes/return). A `void settleDoneRun(...)` regression
     // resolves finish first — settleResolvedAtCall would read true.
@@ -504,7 +504,7 @@ describe('writer.finish settle arbitration (#286)', () => {
     // full no-op — dropping the memo re-runs the CAS + settle arms (FAILED over
     // DONE, double envelope submit, double bounce)
     const writer = createRunWriter('run-1', '', 'msg-1');
-    writer.onLine('all work complete');
+    writer.onLine('{"kind":"result","body":"all work complete"}');
     await writer.finish('task-1', RUN_STATUS.DONE, 0, { ai: { userId: 'agent-1' } });
     await writer.finish('task-1', RUN_STATUS.FAILED, 1, { ai: { userId: 'agent-1' } });
     await drain();
@@ -560,7 +560,7 @@ describe('writer.finish settle arbitration (#286)', () => {
     // round as a decision park until a human
     h.failSubmit = true;
     const writer = createRunWriter('run-1', '', 'msg-1');
-    writer.onLine('all work complete');
+    writer.onLine('{"kind":"result","body":"all work complete"}');
     await writer.finish('task-1', RUN_STATUS.DONE, 0, {
       review: { resultBody: 'submitted review' },
       ai: { userId: 'agent-1' },
@@ -590,7 +590,7 @@ describe('writer.finish settle arbitration (#286)', () => {
     h.reviewerDeleted = true;
     h.failSubmit = true;
     const writer = createRunWriter('run-1', '', 'msg-1');
-    writer.onLine('all work complete');
+    writer.onLine('{"kind":"result","body":"all work complete"}');
     await writer.finish('task-1', RUN_STATUS.DONE, 0, {
       review: { resultBody: 'submitted review' },
       ai: { userId: 'agent-1' },
